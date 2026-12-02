@@ -2529,6 +2529,18 @@ export function findOrCreateCliente(nombre: string, telefono: string | null): nu
   return res.lastInsertRowid as number;
 }
 
+/**
+ * Nombre guardado para un teléfono EXACTO (ya normalizado), o null. Sin LIKE ni
+ * búsquedas parciales. Lo usa solo /api/publico/cliente/nombre, que se encarga
+ * de devolver únicamente la primera palabra.
+ */
+export function getNombreClientePorTelefono(telefono: string): string | null {
+  const fila = getDb()
+    .prepare<string, { nombre: string }>("SELECT nombre FROM clientes WHERE telefono = ? LIMIT 1")
+    .get(telefono);
+  return fila?.nombre ?? null;
+}
+
 export function getClienteById(id: number): Cliente | null {
   return getDb().prepare<number, Cliente>("SELECT * FROM clientes WHERE id = ?").get(id) ?? null;
 }
