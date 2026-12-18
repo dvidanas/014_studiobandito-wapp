@@ -33,6 +33,46 @@ de este fork, no de Corte. Buscar `'pendiente'` en:
 - `src/components/panel/AppointmentCard.tsx` (rama propia con
   Confirmar/Cancelar)
 
+## Horarios especiales (fecha puntual) — `horarios_especiales`
+
+Tabla `horarios_especiales(id, fecha UNIQUE, hora_inicio, hora_fin, motivo,
+created_at)`, creada con `CREATE TABLE IF NOT EXISTS` en `migrate()` de
+`src/lib/db.ts` (aditiva: no toca ninguna tabla existente).
+
+**Es una excepción por fecha puntual (24/12, 31/12…), NO una segunda fuente del
+horario semanal.** La fuente de verdad del horario de todos los días sigue
+siendo `disponibilidad` (+ `horario_negocio` como techo). Esta tabla solo dice
+"ese día, en vez de lo semanal, se atiende de HH:MM a HH:MM corrido". No se usa
+para mostrar ni editar el horario semanal, ni para el pie de la landing.
+
+- `ventanasDeTrabajo(prof, fecha, dow)` en `db.ts` es el **único** lugar que
+  decide la ventana de un día: si hay horario especial para esa fecha devuelve
+  esa ventana; si no, las filas de `disponibilidad`. Lo usan los DOS lectores:
+  `getSlotsDisponibles` (lo que ofrece la landing, `/resumen` y el puente
+  `/api/availability/overview`) y `dentroDelHorario` (lo que validan `createCita`
+  y la reprogramación `updateCita`). Si algún día hay un tercer lector de
+  `disponibilidad`, tiene que pasar por `ventanasDeTrabajo`; si no, la landing
+  ofrece turnos que la reserva rechaza (o al revés).
+- **Un día cerrado SIEMPRE gana.** Los bloqueos (`bloqueos`, incluidos los de
+  `profesional_id NULL` de Días cerrados) se restan después, con o sin horario
+  especial. Un cierre parcial recorta el especial en su franja.
+- El especial aplica a todos los profesionales activos ese día (es del negocio,
+  no de una persona), incluso a quien normalmente no trabaja ese día de semana.
+- Validación (`setHorarioEspecial`): fecha no pasada, `hora_fin > hora_inicio`, y
+  tiene que entrar en el techo (`horario_negocio`) de ese día de la semana; si
+  ese día el techo está cerrado, vale el rango abierto de toda la semana (permite
+  abrir un domingo). Sin techo cargado no hay límite extra. Guardar una fecha que
+  ya existe la reemplaza.
+- `POST` devuelve `afectados`: las citas confirmadas/pendientes de esa fecha que
+  quedan fuera del nuevo horario. **No se cancelan**, solo se avisan.
+- Endpoints (solo con sesión del panel, **no** están en `PUBLIC_PATHS` ni en CORS):
+  `GET`/`POST /api/settings/horarios-especiales`,
+  `DELETE /api/settings/horarios-especiales/[id]`. UI: Config → Horarios →
+  "Horarios especiales" (`HorariosPanel.tsx`), después de Días cerrados.
+- La landing no necesita cambios: ya deshabilita los días sin turnos con
+  `/api/publico/disponibilidad/resumen`. El pie de página sigue mostrando el
+  horario semanal, no las fechas especiales.
+
 ## PUENTE DE COMPATIBILIDAD con la landing pública (temporal)
 
 `03_landing_014` (deploy aparte, Vercel) todavía llama a las URLs viejas de

@@ -244,6 +244,19 @@ function migrate(db: Database.Database) {
       hora_apertura TEXT,
       hora_cierre TEXT
     );
+
+    -- Horario propio para UNA fecha puntual (24/12, 31/12...). REEMPLAZA a las
+    -- franjas semanales de disponibilidad solo ese dia. Es una excepcion por
+    -- fecha, NO una segunda fuente del horario semanal (ver CLAUDE.md). Un dia
+    -- cerrado (bloqueos con profesional_id NULL) siempre gana sobre esto.
+    CREATE TABLE IF NOT EXISTS horarios_especiales (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      fecha TEXT NOT NULL UNIQUE,
+      hora_inicio TEXT NOT NULL,
+      hora_fin TEXT NOT NULL,
+      motivo TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
 
   // Migraciones incrementales del lado del bot (idempotentes)
@@ -1194,6 +1207,31 @@ export interface FiltroDisponibilidad {
 }
 
 /**
+ * Ventanas en las que un profesional atiende una fecha: el horario especial de
+ * esa fecha si existe (una sola franja corrida), o sus filas de `disponibilidad`
+ * para ese dia de la semana. Los bloqueos (dias cerrados) y las citas se restan
+ * DESPUES, igual en los dos casos: un dia cerrado siempre gana.
+ *
+ * Es el UNICO lugar que decide esto: lo usan getSlotsDisponibles (lo que ofrece
+ * la landing) y dentroDelHorario (lo que valida createCita y la reprogramacion).
+ * Si se leyera `disponibilidad` directo en uno solo, la landing ofreceria turnos
+ * que la reserva rechaza (o al reves).
+ */
+function ventanasDeTrabajo(
+  profesionalId: number,
+  fecha: string,
+  diaSemana: number
+): Array<{ hora_inicio: string; hora_fin: string }> {
+  const especial = getHorarioEspecial(fecha);
+  if (especial) return [{ hora_inicio: especial.hora_inicio, hora_fin: especial.hora_fin }];
+  return getDb()
+    .prepare<[number, number], FranjaDisponibilidad>(
+      "SELECT * FROM disponibilidad WHERE profesional_id = ? AND dia_semana = ?"
+    )
+    .all(profesionalId, diaSemana);
+}
+
+/**
  * Slots libres de una fecha. Implementa las queries 1a/1b/1c de queries.sql:
  * horario base del día de semana, menos bloqueos vigentes, menos citas no
  * canceladas.
@@ -1245,11 +1283,8 @@ export function getSlotsDisponibles(fecha: string, filtro: FiltroDisponibilidad 
   const resultado: SlotDisponible[] = [];
 
   for (const prof of profesionales) {
-    const ventanas = db
-      .prepare<[number, number], FranjaDisponibilidad>(
-        "SELECT * FROM disponibilidad WHERE profesional_id = ? AND dia_semana = ?"
-      )
-      .all(prof.id, diaSemana);
+    // Un horario especial de esa fecha reemplaza a las franjas semanales.
+    const ventanas = ventanasDeTrabajo(prof.id, fecha, diaSemana);
     if (!ventanas.length) continue;
 
     const ocupadas: Franja[] = [
@@ -1319,11 +1354,7 @@ export function hayConflicto(
 /** ¿El profesional trabaja esa franja según su horario base, sin bloqueos? */
 function dentroDelHorario(profesionalId: number, fecha: string, horaInicio: string, horaFin: string): boolean {
   const diaSemana = new Date(fecha + "T12:00:00Z").getUTCDay();
-  const ventanas = getDb()
-    .prepare<[number, number], FranjaDisponibilidad>(
-      "SELECT * FROM disponibilidad WHERE profesional_id = ? AND dia_semana = ?"
-    )
-    .all(profesionalId, diaSemana);
+  const ventanas = ventanasDeTrabajo(profesionalId, fecha, diaSemana);
 
   const entra = ventanas.some(
     (v) =>
@@ -2493,6 +2524,132 @@ export function citasEnCierre(
     if (c.fecha === fin && horaHasta && c.hora_inicio >= horaHasta) return false;
     return true;
   });
+}
+
+// ── Horarios especiales por fecha ───────────────────────────
+//
+// Una fecha puntual con horario propio (ej. 24/12 de 10:00 a 20:00 corrido).
+// REEMPLAZA a las franjas semanales de ese dia. Los dias cerrados siguen
+// mandando: el cierre se resta igual despues (ver ventanasDeTrabajo).
+// No es una segunda fuente del horario semanal: es una excepcion por fecha.
+
+export interface HorarioEspecial {
+  id: number;
+  /** 'YYYY-MM-DD' */
+  fecha: string;
+  hora_inicio: string;
+  hora_fin: string;
+  motivo: string | null;
+}
+
+export function getHorarioEspecial(fecha: string): HorarioEspecial | null {
+  return (
+    getDb()
+      .prepare<[string], HorarioEspecial>(
+        "SELECT id, fecha, hora_inicio, hora_fin, motivo FROM horarios_especiales WHERE fecha = ?"
+      )
+      .get(fecha) ?? null
+  );
+}
+
+/** Los de hoy en adelante, en orden. Los pasados ya no sirven. */
+export function listHorariosEspeciales(): HorarioEspecial[] {
+  return getDb()
+    .prepare<[string], HorarioEspecial>(
+      "SELECT id, fecha, hora_inicio, hora_fin, motivo FROM horarios_especiales WHERE fecha >= ? ORDER BY fecha"
+    )
+    .all(hoyEnArgentina());
+}
+
+/**
+ * Limite de un horario especial: el rango abierto total del negocio ESE dia de
+ * la semana, segun el techo (`horario_negocio`). Si ese dia el techo esta
+ * cerrado, vale el rango abierto de toda la semana (permite abrir un dia que
+ * normalmente no se trabaja). Sin techo cargado no hay limite extra.
+ */
+export function limiteHorarioEspecial(fecha: string): { apertura: string; cierre: string; diaCerrado: boolean } | null {
+  const techo = getHorarioNegocio();
+  const dow = new Date(fecha + "T12:00:00Z").getUTCDay();
+  const rangos = (dias: number[]) =>
+    dias.map((d) => techo[d]).filter((r) => r.apertura && r.cierre);
+  let abiertos = rangos([dow]);
+  const diaCerrado = abiertos.length === 0;
+  if (diaCerrado) abiertos = rangos([0, 1, 2, 3, 4, 5, 6]);
+  if (!abiertos.length) return null;
+  return {
+    apertura: abiertos.map((r) => r.apertura!).sort()[0],
+    cierre: abiertos.map((r) => r.cierre!).sort().reverse()[0],
+    diaCerrado,
+  };
+}
+
+export type SetHorarioEspecialResult =
+  | { ok: true; id: number; actualizado: boolean; cerrado: boolean }
+  | { ok: false; error: string };
+
+/**
+ * Crea o reemplaza el horario especial de una fecha. `cerrado` avisa que esa
+ * fecha tambien tiene un dia cerrado, que va a seguir mandando.
+ */
+export function setHorarioEspecial(
+  fecha: string,
+  horaInicio: string,
+  horaFin: string,
+  motivo?: string | null
+): SetHorarioEspecialResult {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha) || Number.isNaN(Date.parse(fecha + "T12:00:00Z"))) {
+    return { ok: false, error: "Fecha inválida (YYYY-MM-DD)." };
+  }
+  if (fecha < hoyEnArgentina()) return { ok: false, error: "La fecha ya pasó." };
+  if (!isValidTime(horaInicio) || !isValidTime(horaFin)) return { ok: false, error: "Hora inválida (HH:MM)." };
+  if (horaFin <= horaInicio) return { ok: false, error: "La hora de fin tiene que ser posterior a la de inicio." };
+
+  const limite = limiteHorarioEspecial(fecha);
+  if (limite && (horaInicio < limite.apertura || horaFin > limite.cierre)) {
+    return {
+      ok: false,
+      error: limite.diaCerrado
+        ? `Ese día de la semana el negocio no abre. El horario tiene que estar dentro de lo que abre el negocio en la semana (${limite.apertura}–${limite.cierre}). Se cambia en Horario del negocio.`
+        : `El horario tiene que estar dentro de lo que abre el negocio ese día (${limite.apertura}–${limite.cierre}). Se cambia en Horario del negocio.`,
+    };
+  }
+
+  const db = getDb();
+  const previo = getHorarioEspecial(fecha);
+  db.prepare(
+    `INSERT INTO horarios_especiales (fecha, hora_inicio, hora_fin, motivo) VALUES (?, ?, ?, ?)
+       ON CONFLICT(fecha) DO UPDATE SET hora_inicio = excluded.hora_inicio,
+         hora_fin = excluded.hora_fin, motivo = excluded.motivo`
+  ).run(fecha, horaInicio, horaFin, motivo && motivo.trim() ? motivo.trim() : null);
+  const { id } = db.prepare<[string], { id: number }>("SELECT id FROM horarios_especiales WHERE fecha = ?").get(fecha)!;
+
+  const cerrado = listDiasCerrados().some((c) => c.desde <= fecha && c.hasta >= fecha);
+  return { ok: true, id, actualizado: !!previo, cerrado };
+}
+
+export function removeHorarioEspecial(id: number): void {
+  getDb().prepare("DELETE FROM horarios_especiales WHERE id = ?").run(id);
+}
+
+/**
+ * Turnos de esa fecha (confirmados o pendientes) que quedan, en parte, fuera
+ * del rango dado. Se avisan al guardar; nunca se cancelan solos.
+ */
+export function citasFueraDeHorarioEspecial(fecha: string, horaInicio: string, horaFin: string): CitaEnCierre[] {
+  const filas = getDb()
+    .prepare<{ fecha: string }, CitaEnCierre>(
+      `SELECT c.id, c.fecha, c.hora_inicio, c.hora_fin, c.estado,
+              cl.nombre AS cliente_nombre, cl.telefono AS cliente_telefono,
+              s.nombre AS servicio_nombre, p.nombre AS profesional_nombre
+         FROM citas c
+         LEFT JOIN clientes cl ON cl.id = c.cliente_id
+         LEFT JOIN servicios s ON s.id = c.servicio_id
+         LEFT JOIN profesionales p ON p.id = c.profesional_id
+        WHERE c.estado IN ('confirmada', 'pendiente') AND c.fecha = @fecha
+        ORDER BY c.hora_inicio`
+    )
+    .all({ fecha });
+  return filas.filter((c) => c.hora_inicio < horaInicio || c.hora_fin > horaFin);
 }
 
 // ── Clientes ────────────────────────────────────────────────

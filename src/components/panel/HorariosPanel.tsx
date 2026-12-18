@@ -20,6 +20,9 @@ import { waLink } from "@/lib/format";
  *                            verdad de los turnos; el techo solo la limita.
  *   3. DÍAS CERRADOS         feriados y cierres puntuales, con los turnos que
  *                            quedan adentro a la vista.
+ *   4. HORARIOS ESPECIALES   una fecha con horario propio (ej. 24/12 corrido).
+ *                            Reemplaza al horario semanal solo ese día; un día
+ *                            cerrado siempre manda sobre un horario especial.
  */
 
 const DIAS = [
@@ -53,6 +56,9 @@ interface Cierre {
   id: number; desde: string; hasta: string;
   hora_desde: string | null; hora_hasta: string | null; motivo: string | null;
 }
+interface HorarioEspecial {
+  id: number; fecha: string; hora_inicio: string; hora_fin: string; motivo: string | null;
+}
 interface CitaAfectada {
   id: number; fecha: string; hora_inicio: string;
   cliente_nombre: string | null; cliente_telefono: string | null;
@@ -77,6 +83,7 @@ export function HorariosPanel({ onSaved }: { onSaved: (msg?: string) => void }) 
   const [techo, setTecho] = useState<Techo>({});
   const [profs, setProfs] = useState<Prof[]>([]);
   const [cierres, setCierres] = useState<Cierre[]>([]);
+  const [especiales, setEspeciales] = useState<HorarioEspecial[]>([]);
   const [cargando, setCargando] = useState(true);
 
   const [guardandoTecho, setGuardandoTecho] = useState(false);
@@ -92,12 +99,20 @@ export function HorariosPanel({ onSaved }: { onSaved: (msg?: string) => void }) 
   const [cancelando, setCancelando] = useState(false);
   const [avisos, setAvisos] = useState<CitaAfectada[]>([]);
 
+  const [nuevoEspecial, setNuevoEspecial] = useState({ fecha: "", desde: "", hasta: "", motivo: "" });
+  const [errorEspecial, setErrorEspecial] = useState("");
+  const [guardandoEspecial, setGuardandoEspecial] = useState(false);
+  const [avisoEspecial, setAvisoEspecial] = useState<{ afectados: CitaAfectada[]; cerrado: boolean } | null>(null);
+  const [borrarEspecialId, setBorrarEspecialId] = useState<number | null>(null);
+
   const cargar = useCallback(async () => {
-    const [t, p, c] = await Promise.all([
+    const [t, p, c, e] = await Promise.all([
       fetch("/api/settings/horario-negocio").then((r) => r.json()),
       fetch("/api/settings/profesionales").then((r) => r.json()),
       fetch("/api/settings/dias-cerrados").then((r) => r.json()),
+      fetch("/api/settings/horarios-especiales").then((r) => r.json()).catch(() => []),
     ]);
+    setEspeciales(Array.isArray(e) ? e : []);
     setTecho(t.horario ?? {});
     setProfs((Array.isArray(p) ? p : []).filter((x: Prof) => x.activo !== 0));
     setCierres(Array.isArray(c) ? c : []);
@@ -218,6 +233,28 @@ export function HorariosPanel({ onSaved }: { onSaved: (msg?: string) => void }) 
       setAfectados([]);
       onSaved(`${body.cancelados?.length ?? 0} turno(s) cancelado(s). Falta avisarles.`);
     }
+  };
+
+  // ── 4. Horarios especiales ────────────────────────────────────────────────
+  const agregarEspecial = async () => {
+    const { fecha, desde, hasta, motivo } = nuevoEspecial;
+    setErrorEspecial("");
+    setAvisoEspecial(null);
+    if (!fecha || !desde || !hasta) { setErrorEspecial("Completá la fecha y las dos horas."); return; }
+    if (hasta <= desde) { setErrorEspecial("La hora de fin tiene que ser posterior a la de inicio."); return; }
+    setGuardandoEspecial(true);
+    const r = await fetch("/api/settings/horarios-especiales", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fecha, hora_desde: desde, hora_hasta: hasta, motivo }),
+    });
+    const body = await r.json().catch(() => ({}));
+    setGuardandoEspecial(false);
+    if (!r.ok) { setErrorEspecial(body.error ?? "No se pudo guardar."); return; }
+    setNuevoEspecial({ fecha: "", desde: "", hasta: "", motivo: "" });
+    setAvisoEspecial({ afectados: body.afectados ?? [], cerrado: !!body.cerrado });
+    await cargar();
+    onSaved(body.actualizado ? "Horario especial actualizado." : "Horario especial guardado.");
   };
 
   if (cargando) return <div className="h-96 animate-pulse bg-[var(--color-wa-hover)] rounded-2xl" />;
@@ -468,6 +505,104 @@ export function HorariosPanel({ onSaved }: { onSaved: (msg?: string) => void }) 
           ))}
         </div>
       </Bloque>
+
+      {/* ── 4. Horarios especiales ─────────────────────────────────────── */}
+      <Bloque titulo="Horarios especiales" bajada="Un horario propio para una fecha puntual (por ejemplo Nochebuena, corrido). Reemplaza al horario de ese día de la semana. Si la fecha también está cerrada, manda el cierre.">
+        {errorEspecial && (
+          <p role="alert" className="mb-3 px-3 py-2 rounded-xl bg-red-50 dark:bg-red-950/30 text-sm text-red-600 dark:text-red-400">{errorEspecial}</p>
+        )}
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-end gap-2 mb-3">
+          <label className="flex flex-col gap-1 col-span-2 sm:col-span-1">
+            <span className="text-[11px] text-[var(--color-wa-text-sec)] uppercase tracking-wider">Fecha</span>
+            <input type="date" aria-label="Fecha del horario especial" className={`${campoFecha} w-full`} min={hoyISO()} value={nuevoEspecial.fecha}
+              onChange={(e) => setNuevoEspecial({ ...nuevoEspecial, fecha: e.target.value })} />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="text-[11px] text-[var(--color-wa-text-sec)] uppercase tracking-wider">Desde</span>
+            <input type="time" aria-label="Hora de inicio del horario especial" className={`${campoHora} w-full`} value={nuevoEspecial.desde}
+              onChange={(e) => setNuevoEspecial({ ...nuevoEspecial, desde: e.target.value })} />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="text-[11px] text-[var(--color-wa-text-sec)] uppercase tracking-wider">Hasta</span>
+            <input type="time" aria-label="Hora de fin del horario especial" className={`${campoHora} w-full`} value={nuevoEspecial.hasta}
+              onChange={(e) => setNuevoEspecial({ ...nuevoEspecial, hasta: e.target.value })} />
+          </label>
+          <label className="flex flex-col gap-1 col-span-2 sm:col-span-1 sm:flex-1 sm:min-w-[140px]">
+            <span className="text-[11px] text-[var(--color-wa-text-sec)] uppercase tracking-wider">Motivo</span>
+            <input type="text" aria-label="Motivo del horario especial" className={`${campoTextoChico} w-full`} placeholder="Nochebuena" value={nuevoEspecial.motivo}
+              onChange={(e) => setNuevoEspecial({ ...nuevoEspecial, motivo: e.target.value })} />
+          </label>
+          <button className={`${BTN} col-span-2 sm:col-span-1`} onClick={agregarEspecial}
+            disabled={guardandoEspecial || !nuevoEspecial.fecha || !nuevoEspecial.desde || !nuevoEspecial.hasta}>
+            {guardandoEspecial ? "Guardando…" : "Guardar"}
+          </button>
+        </div>
+
+        {avisoEspecial && (avisoEspecial.cerrado || avisoEspecial.afectados.length > 0) && (
+          <div className="mb-4 px-4 py-3 rounded-xl border border-amber-300 dark:border-amber-900/50 bg-amber-50 dark:bg-amber-950/30">
+            {avisoEspecial.cerrado && (
+              <p className="text-sm font-semibold text-amber-900 dark:text-amber-200">
+                Esa fecha también está cerrada: el cierre manda y no se van a ofrecer turnos hasta que lo borres en Días cerrados.
+              </p>
+            )}
+            {avisoEspecial.afectados.length > 0 && (
+              <>
+                <p className="text-sm font-semibold text-amber-900 dark:text-amber-200">
+                  {avisoEspecial.afectados.length} turno(s) ya reservado(s) quedan fuera del nuevo horario.
+                </p>
+                <p className="text-xs text-amber-800 dark:text-amber-300 mt-1">
+                  No se cancelaron: siguen en pie y el cliente se va a presentar. Conviene avisarles.
+                </p>
+                <ul className="mt-2 text-sm text-amber-900 dark:text-amber-200 space-y-0.5">
+                  {avisoEspecial.afectados.slice(0, 8).map((a) => (
+                    <li key={a.id}>
+                      {a.fecha} {a.hora_inicio} · {a.cliente_nombre ?? "sin nombre"} · {a.servicio_nombre ?? "—"} · {a.profesional_nombre ?? "—"}
+                    </li>
+                  ))}
+                  {avisoEspecial.afectados.length > 8 && <li>…y {avisoEspecial.afectados.length - 8} más.</li>}
+                </ul>
+              </>
+            )}
+            <button className={`${BTN_SEC} mt-3`} onClick={() => setAvisoEspecial(null)}>Entendido</button>
+          </div>
+        )}
+
+        <div className="flex flex-col gap-2">
+          {especiales.length === 0 && (
+            <p className="text-sm text-[var(--color-wa-text-sec)] py-2">No hay horarios especiales cargados.</p>
+          )}
+          {especiales.map((e) => (
+            <div key={e.id} data-testid="horario-especial" className="flex items-center gap-3 px-4 py-2.5 rounded-xl bg-[var(--color-wa-bg-main)] border border-[var(--color-wa-sep)]">
+              <div className="flex-1 min-w-0">
+                <p className="text-sm font-medium text-[var(--color-wa-text-main)] first-letter:uppercase">
+                  {fechaLarga(e.fecha)}
+                  <span className="text-[var(--color-wa-text-sec)] whitespace-nowrap"> · {e.hora_inicio}–{e.hora_fin}</span>
+                </p>
+                {e.motivo && <p className="text-xs text-[var(--color-wa-text-sec)]">{e.motivo}</p>}
+              </div>
+              <button onClick={() => setBorrarEspecialId(e.id)} aria-label="Borrar horario especial"
+                className="w-10 h-10 shrink-0 flex items-center justify-center rounded-lg text-[var(--color-wa-text-sec)] hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors">
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                </svg>
+              </button>
+            </div>
+          ))}
+        </div>
+      </Bloque>
+
+      {borrarEspecialId !== null && (
+        <ConfirmDialog
+          message="¿Borrar este horario especial? Esa fecha vuelve a su horario semanal."
+          onConfirm={async () => {
+            await fetch(`/api/settings/horarios-especiales/${borrarEspecialId}`, { method: "DELETE" });
+            setBorrarEspecialId(null);
+            await cargar();
+            onSaved("Horario especial borrado.");
+          }}
+          onCancel={() => setBorrarEspecialId(null)}
+        />
+      )}
 
       {borrarId !== null && (
         <ConfirmDialog
